@@ -18,6 +18,9 @@ export function mcpToolName(name: string): string {
   const hash = createHash('sha256').update(name).digest('hex').slice(0, 12);
   return `dsh_${name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40)}_${hash}`;
 }
+function isBridgeServer(server: unknown): server is string {
+  return typeof server === 'string' && /^dsh-bridge(?:_[0-9a-f]+)?$/.test(server);
+}
 export class DshMcpBridge {
   readonly tools: { mcpName: string; schema: ToolSchema; validate: ValidateFunction }[];
   private token = randomBytes(32).toString('hex');
@@ -69,8 +72,6 @@ export class DshMcpBridge {
     rawInput?: unknown;
     args?: unknown;
   }): boolean {
-    const isBridgeServer = (s: unknown): boolean =>
-      typeof s === 'string' && /^dsh-bridge(?:_[0-9a-f]+)?$/.test(s);
     const meta = call._meta?.mcp;
     if (meta && typeof meta === 'object') {
       const { server, tool } = meta as Record<string, unknown>;
@@ -91,6 +92,30 @@ export class DshMcpBridge {
           return true;
       }
     }
+    return false;
+  }
+  /**
+   * True when an unowned `call_mcp_tool` update is clearly a malformed attempt
+   * to invoke a DSH bridge tool rather than a native tool or another MCP server.
+   *
+   * Never grants permission: `onPermission` still requires strict `owns()`.
+   */
+  isMalformedBridgeCall(call: {
+    name?: string | null;
+    rawInput?: unknown;
+    args?: unknown;
+  }): boolean {
+    if (call.name && call.name !== 'call_mcp_tool') return false;
+    const input = call.rawInput ?? call.args;
+    if (!input || typeof input !== 'object') return false;
+    const { ServerName, ToolName } = input as Record<string, unknown>;
+    const hasServer = typeof ServerName === 'string' && ServerName.length > 0;
+    const hasTool = typeof ToolName === 'string' && ToolName.length > 0;
+    const serverIsRegisteredTool = hasServer && this.tools.some((t) => t.mcpName === ServerName);
+    const toolIsRegisteredTool = hasTool && this.tools.some((t) => t.mcpName === ToolName);
+    if (serverIsRegisteredTool && !hasTool) return true;
+    if (isBridgeServer(ServerName) && !toolIsRegisteredTool) return true;
+    if (toolIsRegisteredTool && !hasServer) return true;
     return false;
   }
   async start(): Promise<McpServerHttp & { type: 'http' }> {

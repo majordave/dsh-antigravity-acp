@@ -473,6 +473,37 @@ describe('DSH tool round trips over ACP + MCP', () => {
       code: 'ACP_NATIVE_TOOLS_UNSUPPORTED',
     });
   });
+  it('lets a malformed DSH bridge call_mcp_tool fail and recover without aborting the turn', async () => {
+    const { adapter, options } = fixture('bridge-malformed-mcp');
+    const cs = await collect(adapter, options);
+    expect(cs.some((c) => c.type === 'tool-call-delta')).toBe(false);
+    expect(
+      cs
+        .filter((c) => c.type === 'text-delta')
+        .map((c) => c.text)
+        .join(''),
+    ).toBe('RECOVERED=none');
+    expect(cs.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } });
+    expect(adapter.diagnostics().activeToolSessions).toBe(0);
+  });
+  it('still cancels a permission request for a malformed bridge call_mcp_tool', async () => {
+    const { adapter, options } = fixture('bridge-malformed-mcp-permission');
+    const cs = await collect(adapter, options);
+    expect(
+      cs
+        .filter((c) => c.type === 'text-delta')
+        .map((c) => c.text)
+        .join(''),
+    ).toBe('RECOVERED=cancelled');
+    expect(cs.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } });
+  });
+  it('rejects a call_mcp_tool targeting an external MCP server with ACP_MCP_CALL_UNSUPPORTED', async () => {
+    const { adapter, options } = fixture('bridge-external-mcp');
+    await expect(collect(adapter, options)).rejects.toMatchObject({
+      code: 'ACP_MCP_CALL_UNSUPPORTED',
+    });
+    expect(adapter.diagnostics().activeToolSessions).toBe(0);
+  });
   it('requires server HTTP MCP support before attempting a tool generation', async () => {
     const { adapter, options } = fixture('normal');
     await expect(collect(adapter, options)).rejects.toMatchObject({ code: 'ACP_MCP_UNSUPPORTED' });

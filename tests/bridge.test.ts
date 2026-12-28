@@ -86,7 +86,10 @@ describe('local MCP bridge', () => {
     expect(bridge.owns({ _meta: { mcp: { server: 'evil', tool: name } } })).toBe(false);
     expect(bridge.owns({ title: `dsh-bridge_${name}` })).toBe(false);
     expect(
-      bridge.owns({ name: 'call_mcp_tool', rawInput: { ServerName: 'dsh-bridge', ToolName: name } }),
+      bridge.owns({
+        name: 'call_mcp_tool',
+        rawInput: { ServerName: 'dsh-bridge', ToolName: name },
+      }),
     ).toBe(true);
     expect(
       bridge.owns({
@@ -109,6 +112,40 @@ describe('local MCP bridge', () => {
         rawInput: { ServerName: 'dsh-bridge', ToolName: 'workspace.read' },
       }),
     ).toBe(false);
+  });
+  it('detects malformed DSH bridge call_mcp_tool calls without loosening owns()', async () => {
+    const { bridge, client } = await fixture();
+    const name = (await client.listTools()).tools[0]!.name;
+    const malformedCases = [
+      // Exact pattern from session-3dc3cabe (agy step 276/277): tool name placed in ServerName.
+      { name: 'call_mcp_tool', rawInput: { ServerName: name, Arguments: { path: 'a.md' } } },
+      { name: 'call_mcp_tool', rawInput: { ServerName: name, ToolName: '' } },
+      { name: 'call_mcp_tool', rawInput: { ServerName: 'dsh-bridge', Arguments: {} } },
+      { name: 'call_mcp_tool', rawInput: { ServerName: 'dsh-bridge_b756f7b4', ToolName: '' } },
+      { name: 'call_mcp_tool', rawInput: { ServerName: 'dsh-bridge', ToolName: 'unknown_tool' } },
+      { name: 'call_mcp_tool', rawInput: { ToolName: name, Arguments: { path: 'a.md' } } },
+      { name: 'call_mcp_tool', rawInput: { ServerName: '', ToolName: name } },
+      { rawInput: { ServerName: name } },
+    ];
+    for (const c of malformedCases) {
+      expect(bridge.owns(c)).toBe(false);
+      expect(bridge.isMalformedBridgeCall(c)).toBe(true);
+    }
+    const rejectedCases = [
+      {
+        name: 'call_mcp_tool',
+        rawInput: { ServerName: 'outline', ToolName: 'delete_document', Arguments: {} },
+      },
+      { name: 'call_mcp_tool', rawInput: { ServerName: 'outline', Arguments: {} } },
+      { name: 'call_mcp_tool', rawInput: { ServerName: 'dsh-bridge_nothex', ToolName: 'unknown' } },
+      { name: 'call_mcp_tool', rawInput: { ServerName: name, ToolName: 'other_tool' } },
+      { name: 'read_file', rawInput: { ServerName: name } },
+      { name: 'read_file', rawInput: { ServerName: 'dsh-bridge', ToolName: 'unknown' } },
+    ];
+    for (const c of rejectedCases) {
+      expect(bridge.owns(c)).toBe(false);
+      expect(bridge.isMalformedBridgeCall(c)).toBe(false);
+    }
   });
   it('creates distinct names for colliding normalized DSH names and rejects duplicate names', async () => {
     const b = new DshMcpBridge(

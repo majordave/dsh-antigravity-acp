@@ -372,15 +372,23 @@ export class ToolSessions {
         if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
           if (this.config.nativeSearch && search.accepts(u)) return;
           if (this.config.nativeImageGen && imageGen.accepts(u)) return;
-          if (b.bridge.owns(u)) b.trustedAcpIds.add(u.toolCallId);
-          else if (!b.trustedAcpIds.has(u.toolCallId))
+          if (b.bridge.owns(u) || b.bridge.isMalformedBridgeCall(u))
+            b.trustedAcpIds.add(u.toolCallId);
+          else if (!b.trustedAcpIds.has(u.toolCallId)) {
+            const isMcpCall = (u as { name?: unknown }).name === 'call_mcp_tool';
             this.fail(
               b,
-              acpError(
-                'Antigravity attempted a native tool outside the DSH MCP bridge. The request was cancelled.',
-                'ACP_NATIVE_TOOLS_UNSUPPORTED',
-              ),
+              isMcpCall
+                ? acpError(
+                    'Antigravity attempted an MCP tool call outside the DSH bridge. The request was cancelled.',
+                    'ACP_MCP_CALL_UNSUPPORTED',
+                  )
+                : acpError(
+                    'Antigravity attempted a native tool outside the DSH MCP bridge. The request was cancelled.',
+                    'ACP_NATIVE_TOOLS_UNSUPPORTED',
+                  ),
             );
+          }
           return; // Agent-owned ACP updates are never fabricated into DSH tool calls.
         }
         const w = b.writer;

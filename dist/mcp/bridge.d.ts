@@ -21,6 +21,17 @@ export declare class DshMcpBridge {
         rawInput?: unknown;
         args?: unknown;
     }): boolean;
+    /**
+     * True when an unowned `call_mcp_tool` update is clearly a malformed attempt
+     * to invoke a DSH bridge tool rather than a native tool or another MCP server.
+     *
+     * Never grants permission: `onPermission` still requires strict `owns()`.
+     */
+    isMalformedBridgeCall(call: {
+        name?: string | null;
+        rawInput?: unknown;
+        args?: unknown;
+    }): boolean;
     start(): Promise<McpServerHttp & {
         type: 'http';
     }>;

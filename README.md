@@ -308,6 +308,7 @@ Because `nativeImageGen` is on by default, the plugin accepts ACP `tool_call` up
 | ACP_AUTH_REQUIRED              | Complete the official browser authorization on first message               |
 | ACP_INVALID_MODEL              | Choose an exact ID announced by doctor/model picker                        |
 | ACP_MCP_UNSUPPORTED            | Use the supported official server with HTTP MCP capability                 |
+| ACP_MCP_CALL_UNSUPPORTED       | Retry using only the DSH bridge MCP server; external MCP call was cancelled |
 | ACP_NATIVE_TOOLS_UNSUPPORTED   | Retry using only the DSH bridge tools; native agent activity was cancelled |
 | ACP_TOOL_RESULTS_MISSING       | Retry from saved DSH history; a tool result was missing/duplicated         |
 | ACP_TOOL_TIMEOUT               | Finish approval/execution within the deadline, or increase toolTimeoutMs   |

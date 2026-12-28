@@ -235,6 +235,74 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       });
       return;
     }
+    // External MCP server call via call_mcp_tool must remain fail-closed.
+    if (variant === 'bridge-external-mcp') {
+      update(sid, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'ext-mcp-1',
+        name: 'call_mcp_tool',
+        kind: 'other',
+        title: 'Run call_mcp_tool',
+        rawInput: { ServerName: 'outline', ToolName: 'delete_document', Arguments: {} },
+        status: 'in_progress',
+      });
+      return;
+    }
+    // Malformed call_mcp_tool targeting the bridge: tool name placed in ServerName, missing ToolName.
+    if (
+      (variant === 'bridge-malformed-mcp' || variant === 'bridge-malformed-mcp-permission') &&
+      bridges.get(sid)?.length
+    ) {
+      const descriptor = bridges.get(sid)[0];
+      const mcp = new Client({ name: 'fake-acp', version: '1' });
+      await mcp.connect(
+        new StreamableHTTPClientTransport(new URL(descriptor.url), {
+          requestInit: {
+            headers: Object.fromEntries(descriptor.headers.map((h) => [h.name, h.value])),
+          },
+        }),
+      );
+      try {
+        const tools = (await mcp.listTools()).tools;
+        const badCall = {
+          toolCallId: 'malformed-mcp-1',
+          name: 'call_mcp_tool',
+          kind: 'other',
+          title: 'Run call_mcp_tool',
+          rawInput: { ServerName: tools[0].name, Arguments: { path: 'a.md' } },
+          status: 'in_progress',
+        };
+        update(sid, { sessionUpdate: 'tool_call', ...badCall });
+        let outcome = 'none';
+        if (variant === 'bridge-malformed-mcp-permission') {
+          const rid = 'permission-malformed';
+          const permission = new Promise((resolve) => replies.set(rid, resolve));
+          send({
+            id: rid,
+            method: 'session/request_permission',
+            params: {
+              sessionId: sid,
+              toolCall: badCall,
+              options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
+            },
+          });
+          outcome = (await permission).outcome.outcome;
+        }
+        update(sid, {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'malformed-mcp-1',
+          status: 'failed',
+        });
+        update(sid, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'RECOVERED=' + outcome },
+        });
+        ok({ stopReason: 'end_turn' });
+      } finally {
+        await mcp.close();
+      }
+      return;
+    }
     if (
       (variant === 'bridge-chat' || variant === 'bridge-chat-resume') &&
       bridges.get(sid)?.length &&
