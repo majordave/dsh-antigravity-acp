@@ -9,7 +9,7 @@ import { lastCallUsage } from '../acp/usage-store.js';
 import { aborted, acpError, classify } from '../acp/errors.js';
 import { modelInputModalities } from '../models.js';
 import { assertServerAcceptsImages, preparePromptImages, preparedImage, } from '../images.js';
-import { buildContinuationPromptBlocks, buildPromptBlocks, isHuman, messageText, sourceKind, validateMessages, validateOptions, } from '../prompt.js';
+import { buildContinuationPromptBlocks, buildPromptBlocks, buildToolResultPromptBlocks, isHuman, messageText, sourceKind, validateMessages, validateOptions, } from '../prompt.js';
 import { DshMcpBridge } from './bridge.js';
 import { SessionResumeStore, hashEntry, hashHistory } from './resume-store.js';
 function history(messages) {
@@ -422,9 +422,30 @@ export class ToolSessions {
             updatedAt: Date.now(),
         });
     }
-    /** Reopen a resting conversation for the next DSH turn. */
+    /** True when every parked call has exactly one DSH result among the added messages. */
+    answered(b, added) {
+        const exposed = [...b.pending.values()].filter((p) => p.exposed);
+        return (exposed.length > 0 &&
+            exposed.every((p) => added.filter((m) => m.role === 'tool' && m.toolCallId === p.call.id).length === 1));
+    }
+    /**
+     * End the prompt parked on DSH tools and keep its ACP session, so the results can
+     * follow in a new prompt. False means the session is not safe to continue.
+     */
+    async interrupt(b, signal) {
+        clearTimeout(b.timer);
+        if (!b.turn || !b.sessionId || b.error)
+            return false;
+        const ended = await b.client.cancelTurn(b.sessionId, b.turn, signal);
+        for (const pending of b.pending.values())
+            pending.resolve(unavailable());
+        b.pending.clear();
+        return ended && !b.error && !b.cleanup;
+    }
+    /** Reopen a resting or interrupted conversation for its next ACP prompt. */
     wake(b, o) {
         clearTimeout(b.timer);
+        b.listeners.splice(0).forEach((remove) => remove());
         b.resting = undefined;
         b.done = false;
         b.stop = '';
@@ -579,13 +600,24 @@ export class ToolSessions {
                 validateMessages(tail);
                 prepared = await readImages(tail);
                 if (prepared.hasActiveImages) {
-                    // Antigravity CLI offloads MCP tool-result images to disk instead of
-                    // passing pixels to the model; rebuild through ACP session/prompt so
-                    // the new image blocks travel inline.
+                    // Antigravity CLI offloads MCP tool-result images to disk, so pixels must
+                    // travel in session/prompt. End the parked prompt and send the results to
+                    // the same ACP session: a rebuild would condense away the conversation.
                     assertServerAcceptsImages(b.client.initializeResult, prepared);
-                    prompt = await fullPrompt();
-                    await this.close(b);
-                    b = undefined;
+                    const continued = this.answered(b, tail)
+                        ? buildToolResultPromptBlocks(o, prepared.messages, this.config, prepared)
+                        : undefined;
+                    if (continued && (await this.interrupt(b, o.signal))) {
+                        this.wake(b, o);
+                        prompt = continued;
+                    }
+                    else {
+                        if (o.signal?.aborted)
+                            throw aborted();
+                        prompt = await fullPrompt();
+                        await this.close(b);
+                        b = undefined;
+                    }
                     fresh = true;
                 }
             }
@@ -629,7 +661,7 @@ export class ToolSessions {
                 this.generations++;
                 this.deadline(b, this.config.timeoutMs, 'ACP_TIMEOUT');
                 // Per-segment generation and tool deadlines above own the budget while MCP is parked.
-                void b.client.prompt(b.sessionId, prompt, b.controller.signal, 2147483647).then((result) => {
+                b.turn = b.client.prompt(b.sessionId, prompt, b.controller.signal, 2147483647).then((result) => {
                     b.stop = result.stopReason;
                     b.done = true;
                     b.writer?.wake?.();

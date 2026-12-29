@@ -271,8 +271,11 @@ Because `nativeImageGen` is on by default, the plugin accepts ACP `tool_call` up
   occurrences offloaded through `IMAGE_OFFLOAD_REQUIRED`) and sent as native ACP
   `image` blocks in `session/prompt`. When a tool result (such as `read_image`)
   or post-tool context introduces active images during a parked tool loop, the
-  adapter rebuilds through `session/prompt` so Antigravity delivers pixels
-  inline instead of offloading MCP tool-result resources to disk. Each image keeps its DSH handle text in
+  adapter ends the parked prompt and sends the results with their images to the
+  same ACP session through `session/prompt`, because Antigravity offloads MCP
+  tool-result images to disk. It rebuilds from DSH history only when the server
+  does not confirm the cancellation within `cancelGraceMs` or the results exceed
+  `promptBudgetBytes`. Each image keeps its DSH handle text in
   the transcript; images whose message is condensed out of the prompt are not
   sent. Audio is not implemented, and non-image, non-text tool-result blocks are
   sent as JSON metadata.

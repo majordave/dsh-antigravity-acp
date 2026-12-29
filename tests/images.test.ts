@@ -21,7 +21,11 @@ import {
   type ImageRequestTargetLike,
   type ImageHost,
 } from '../src/images.js';
-import { buildContinuationPromptBlocks, buildPromptBlocks } from '../src/prompt.js';
+import {
+  buildContinuationPromptBlocks,
+  buildPromptBlocks,
+  buildToolResultPromptBlocks,
+} from '../src/prompt.js';
 import type { AcpGenerateOptions as GenerateOptions } from '../src/request.js';
 
 const live: AntigravityAcpAdapter[] = [];
@@ -287,47 +291,189 @@ describe('image delivery through the adapter', () => {
     expect(text(chunks)).toContain('IMG=image/png:' + b64(pngBytes));
   });
 
-  it('rebuilds through ACP session/prompt when tool results or post-tool context add images', async () => {
-    const toolImage = ref('tool');
-    const contextImage = ref('ctx');
-    const toolBytes = new Uint8Array([10, 20, 30]);
-    const contextBytes = new Uint8Array([40, 50, 60]);
-    const { store } = fakeStore({
-      [toolImage.attachmentId]: toolBytes,
-      [contextImage.attachmentId]: contextBytes,
-    });
-    const a = adapter('bridge-chat', store);
-    const first = request([human('CALL_TOOL read it')], {
-      sessionId: SessionId('img-tools'),
-      tools: [readTool],
-    });
-    const parked = await collect(a, first);
-    expect(parked.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } });
-    const call = parked.flatMap((c) =>
-      c.type === 'block-end' && c.block.type === 'tool-call' ? [c.block as ToolCallBlock] : [],
-    )[0]!;
-    const resumed = {
-      ...first,
+  // Tool processes are counted once they close: 0 means the parked one is still in use.
+  const closedProcesses = (a: AntigravityAcpAdapter) => a.diagnostics().processStarts;
+  const blocksOf = (chunks: StreamChunk[]) =>
+    chunks.flatMap((c) => (c.type === 'block-end' ? [c.block] : []));
+  /** The DSH request that answers a parked call with text plus an image, like a cua screenshot. */
+  function withScreenshot(
+    o: GenerateOptions,
+    parked: StreamChunk[],
+    toolText: string,
+    ...images: { image: ImageAttachmentRefLike; as: 'tool' | 'context' }[]
+  ): GenerateOptions {
+    const call = blocksOf(parked).find((b) => b.type === 'tool-call') as ToolCallBlock;
+    const pick = (as: string) => images.filter((i) => i.as === as).map((i) => imageBlock(i.image));
+    return {
+      ...o,
       messages: [
-        ...first.messages,
+        ...o.messages,
         createAssistantMessage({
-          source: { provider: first.provider, model: first.model },
-          content: parked.flatMap((c) => (c.type === 'block-end' ? [c.block] : [])),
+          source: { provider: o.provider, model: o.model },
+          content: blocksOf(parked),
         }),
         {
           role: 'tool',
           toolCallId: call.id,
           isError: false,
-          content: [{ type: 'text', text: 'loaded' }, imageBlock(toolImage)],
+          content: [{ type: 'text', text: toolText }, ...pick('tool')],
         },
-        { role: 'user', source: { kind: 'ptc-mode' }, content: [imageBlock(contextImage)] },
+        ...(pick('context').length
+          ? [{ role: 'user', source: { kind: 'ptc-mode' }, content: pick('context') }]
+          : []),
       ],
     } as GenerateOptions;
-    const done = await collect(a, resumed);
+  }
+  const toolRequest = (id: string) =>
+    request(
+      [
+        human('EARLIER_TURN_MARKER'),
+        createAssistantMessage({
+          source: { provider: 'antigravity-acp', model: 'fake-model' },
+          content: [{ type: 'text', text: 'earlier answer' }],
+        }),
+        human('CALL_TOOL read it'),
+      ],
+      { sessionId: SessionId(id), tools: [readTool] },
+    );
+  const toolImage = ref('tool');
+  const contextImage = ref('ctx');
+  const toolBytes = new Uint8Array([10, 20, 30]);
+  const contextBytes = new Uint8Array([40, 50, 60]);
+  const screenshots = () =>
+    fakeStore({
+      [toolImage.attachmentId]: toolBytes,
+      [contextImage.attachmentId]: contextBytes,
+    }).store;
+
+  it('sends tool-result and post-tool images to the same ACP session without resending the history', async () => {
+    const a = adapter('bridge-chat', screenshots());
+    const first = toolRequest('img-tools');
+    const parked = await collect(a, first);
+    expect(parked.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } });
+    const second = withScreenshot(
+      first,
+      parked,
+      'loaded',
+      { image: toolImage, as: 'tool' },
+      { image: contextImage, as: 'context' },
+    );
+    const done = await collect(a, second);
     expect(done.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } });
     // IMG=... is emitted only for native ACP session/prompt image blocks, not MCP tool results.
     expect(text(done)).toContain('IMG=image/png:' + b64(toolBytes));
     expect(text(done)).toContain('IMG=image/png:' + b64(contextBytes));
+    expect(text(done)).toContain('loaded');
+    expect(text(done)).toContain('CALL_TOOL read it');
+    expect(text(done)).not.toContain('EARLIER_TURN_MARKER');
+    expect(closedProcesses(a)).toBe(0);
+
+    // The next human turn keeps using that conversation.
+    const next = await collect(a, {
+      ...second,
+      messages: [
+        ...second.messages,
+        createAssistantMessage({
+          source: { provider: first.provider, model: first.model },
+          content: blocksOf(done),
+        }),
+        human('and now?'),
+      ],
+    });
+    expect(text(next)).toContain('and now?');
+    expect(text(next)).not.toContain('EARLIER_TURN_MARKER');
+    expect(closedProcesses(a)).toBe(0);
+  });
+
+  it('keeps one ACP session across consecutive screenshots in the same turn', async () => {
+    const a = adapter('bridge-chat', screenshots());
+    const first = toolRequest('img-twice');
+    const second = withScreenshot(first, await collect(a, first), 'CALL_AGAIN', {
+      image: toolImage,
+      as: 'tool',
+    });
+    const parkedAgain = await collect(a, second);
+    expect(parkedAgain.at(-1)).toEqual({ type: 'finish', reason: { kind: 'tool-calls' } });
+    const done = await collect(
+      a,
+      withScreenshot(second, parkedAgain, 'last one', { image: contextImage, as: 'tool' }),
+    );
+    expect(text(done)).toContain('IMG=image/png:' + b64(contextBytes));
+    expect(text(done)).not.toContain(b64(toolBytes));
+    expect(text(done)).not.toContain('EARLIER_TURN_MARKER');
+    expect(closedProcesses(a)).toBe(0);
+  });
+
+  it('rebuilds from DSH history when the server does not acknowledge the cancellation', async () => {
+    const a = adapter('bridge-chat-ignore-cancel', screenshots(), { cancelGraceMs: 100 });
+    const first = toolRequest('img-no-ack');
+    const done = await collect(
+      a,
+      withScreenshot(first, await collect(a, first), 'loaded', { image: toolImage, as: 'tool' }),
+    );
+    expect(done.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } });
+    expect(text(done)).toContain('EARLIER_TURN_MARKER');
+    expect(text(done)).toContain('IMG=image/png:' + b64(toolBytes));
+    expect(closedProcesses(a)).toBe(1);
+  });
+
+  it('rebuilds with a condensed history when the tool result exceeds the prompt budget', async () => {
+    const a = adapter('bridge-chat', screenshots(), { promptBudgetBytes: 9000 });
+    const first = toolRequest('img-too-large');
+    const done = await collect(
+      a,
+      withScreenshot(first, await collect(a, first), 'z'.repeat(12000), {
+        image: toolImage,
+        as: 'tool',
+      }),
+    );
+    expect(done.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } });
+    expect(text(done)).toMatch(/truncated \d+ bytes/);
+    expect(text(done)).toContain('IMG=image/png:' + b64(toolBytes));
+  });
+
+  it('stops promptly when the turn is aborted while the parked prompt is being cancelled', async () => {
+    const a = adapter('bridge-chat-ignore-cancel', screenshots(), { cancelGraceMs: 2500 });
+    const first = toolRequest('img-abort');
+    const second = withScreenshot(first, await collect(a, first), 'loaded', {
+      image: toolImage,
+      as: 'tool',
+    });
+    const control = new AbortController();
+    setTimeout(() => control.abort(), 50);
+    await expect(collect(a, { ...second, signal: control.signal })).rejects.toMatchObject({
+      code: 'ABORTED',
+    });
+    expect(closedProcesses(a)).toBe(1);
+    expect(a.diagnostics().activeToolSessions).toBe(0);
+  });
+
+  it('names each finished call when parallel results arrive with images', async () => {
+    const added = [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool-call', id: 'c1', name: 'read_image', arguments: '{"path":"one.png"}' },
+          { type: 'tool-call', id: 'c2', name: 'read_image', arguments: '{"path":"two.png"}' },
+        ],
+      },
+      { role: 'tool', toolCallId: 'c1', isError: false, content: [imageBlock(toolImage)] },
+      { role: 'tool', toolCallId: 'c2', isError: true, content: [{ type: 'text', text: 'gone' }] },
+    ] as never;
+    const prepared = await preparePromptImages(added, hostOf(screenshots()), 'm', true);
+    const blocks = buildToolResultPromptBlocks(
+      request([human('compare both')]),
+      prepared.messages as never,
+      resolveConfig(),
+      prepared,
+    )!;
+    const prompt = (blocks[0] as { text: string }).text;
+    expect(prompt).toContain('one.png');
+    expect(prompt).toContain('two.png');
+    expect(prompt).toContain('gone');
+    expect(prompt).toContain('compare both');
+    expect(prompt).toMatch(/Do not repeat those calls/);
+    expect(blocks.filter((b) => b.type === 'image')).toHaveLength(1);
   });
 
   it('keeps JSON-escaped image markers from earlier turns and non-human messages in buildPromptBlocks', async () => {

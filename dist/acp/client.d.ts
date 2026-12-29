@@ -33,6 +33,11 @@ export declare class AcpClient {
     private chooseModel;
     prompt(sessionId: string, prompt: string | ContentBlock[], signal?: AbortSignal, timeoutMs?: number): Promise<PromptResponse>;
     logout(signal?: AbortSignal): Promise<void>;
+    /**
+     * Cancel a running prompt but keep its session for the next one. Resolves to
+     * true once the server ended that prompt, false when it did not in time.
+     */
+    cancelTurn(sessionId: string, turn: Promise<unknown>, signal?: AbortSignal): Promise<boolean>;
     cancelAndReset(sessionId?: string): Promise<void>;
     reset(): Promise<void>;
     dispose(): Promise<void>;

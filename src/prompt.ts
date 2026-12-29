@@ -131,6 +131,54 @@ export function buildContinuationPrompt(
   return byteLength(prompt) <= config.promptBudgetBytes ? prompt : undefined;
 }
 
+/**
+ * Prompt that hands finished DSH tool calls to the ACP session that asked for them,
+ * after its turn was ended to attach images. Returns undefined when it does not fit
+ * the input budget, so the caller rebuilds instead.
+ */
+export function buildToolResultPromptBlocks(
+  options: GenerateOptions,
+  added: GenerateOptions['messages'],
+  config: Config,
+  prepared?: PreparedImages,
+): AcpContentBlock[] | undefined {
+  validateOptions(options, config);
+  const calls = new Map(
+    added.flatMap((m) =>
+      m.role === 'assistant'
+        ? m.content.flatMap((c) => (c.type === 'tool-call' ? [[c.id as string, c] as const] : []))
+        : [],
+    ),
+  );
+  // The agent knows its own calls but not DSH's ids: name them, and repeat the
+  // arguments only when several results must be told apart.
+  const results = renderMessages(
+    added.filter((m) => m.role !== 'assistant'),
+    prepared,
+  ).map((m) => {
+    const call = m.toolCallId ? calls.get(m.toolCallId) : undefined;
+    if (!call) return m;
+    return {
+      ...m,
+      call: { name: call.name, ...(calls.size > 1 ? { arguments: call.arguments } : {}) },
+    };
+  });
+  const human = [...options.messages].reverse().find(isHuman);
+  const request = human && messageText(human, prepared);
+  const prompt = [
+    'DeepSeek Harness ended your previous step only to attach images, which cannot reach you inside MCP tool results. This is the same task: the DSH tool calls you were waiting for did finish, even if this conversation shows them as canceled. The JSON below holds their real results and any context DSH added; the images follow it. Do not repeat those calls.',
+    'The same rules apply: use only tools supplied by the dsh-bridge MCP server, never built-in Antigravity tools.',
+    JSON.stringify({ messages: results }),
+    'Continue the current request from where you left off, without starting over.',
+    ...(request
+      ? [
+          `Current human request, for reference:\n<<<\n${shortenText(request, RESTATE_EXCERPT_BYTES)}\n>>>`,
+        ]
+      : []),
+  ].join('\n\n');
+  return byteLength(prompt) <= config.promptBudgetBytes ? toBlocks(prompt, prepared) : undefined;
+}
+
 function renderMessages(
   messages: GenerateOptions['messages'],
   prepared?: PreparedImages,
@@ -168,6 +216,11 @@ type Rendered = {
 };
 
 const OLD_TOOL_OUTPUT_BYTES = 4000;
+const DIALOGUE_MESSAGE_BYTES = 1500;
+const CATALOG_LINE_CHARS = 140;
+// Session-wide context. DSH logs it after the first human message, so it is
+// recognized by source, not by position.
+const SESSION_CONTEXT = new Set(['agent-instructions', 'runtime-context', 'skill-catalog']);
 const byteLength = (s: string) => Buffer.byteLength(s, 'utf8');
 
 function shortenText(value: string, maxBytes: number): string {
@@ -212,6 +265,50 @@ export const isHuman = (m: PromptMessage) =>
 
 const isPreamble = (m: PromptMessage) => m.role === 'system' || (m.role === 'user' && !isHuman(m));
 
+/** Keeps every catalog entry and its name, with a shorter description. */
+function shortenCatalog(message: Rendered): Rendered {
+  if (message.source !== 'skill-catalog') return message;
+  const line = (s: string) =>
+    s.startsWith('- ') && s.length > CATALOG_LINE_CHARS ? s.slice(0, CATALOG_LINE_CHARS) + '…' : s;
+  return {
+    ...message,
+    content: message.content.map((block) =>
+      typeof block.text === 'string'
+        ? { ...block, text: block.text.split('\n').map(line).join('\n') }
+        : block,
+    ),
+  };
+}
+
+const note = (text: string): Rendered => ({
+  role: 'user',
+  source: 'dsh-antigravity-acp',
+  content: [{ type: 'text', text }],
+});
+
+/**
+ * The newest human messages and final answers among the omitted ones, so a request
+ * such as "check this" keeps what it refers to when a long turn fills the budget.
+ */
+function recentDialogue(dropped: Rendered[], maxBytes: number): Rendered[] {
+  const heading = note('[Latest dialogue of the omitted messages, without tool calls]');
+  const size = (m: Rendered) => byteLength(JSON.stringify(m)) + 1;
+  let left = maxBytes - size(heading);
+  const picked: Rendered[] = [];
+  for (const m of [...dropped].reverse()) {
+    const human = m.role === 'user' && (m.source ?? 'user') === 'user';
+    const answer = m.role === 'assistant' && !m.content.some((b) => b.type === 'tool-call');
+    if (!human && !answer) continue;
+    const content = m.content.filter((b) => b.type === 'text' && b.text?.trim());
+    if (!content.length) continue;
+    const short = shortenAll({ ...m, content }, DIALOGUE_MESSAGE_BYTES);
+    left -= size(short);
+    if (left < 0) break;
+    picked.unshift(short);
+  }
+  return picked.length ? [heading, ...picked] : [];
+}
+
 // The official Antigravity server keeps only the first 192,000 bytes of a
 // prompt and silently drops the rest, which hid the newest messages (and the
 // human's latest request) from the model. Keep the session preamble (leading
@@ -223,9 +320,46 @@ function fitToBudget(
   render: (history: Rendered[]) => string,
   budget: number,
 ): string {
-  let prompt = render(messages);
-  if (byteLength(prompt) <= budget) return prompt;
+  const whole = render(messages);
+  if (byteLength(whole) <= budget) return whole;
 
+  const full = condense(messages, originals, render, budget);
+  const reserve = Math.floor(budget / 9);
+  if (recentDialogue(full.dropped, reserve).length) {
+    const tighter = condense(messages, originals, render, budget - reserve);
+    const prompt = render([
+      ...tighter.before,
+      ...recentDialogue(tighter.dropped, reserve),
+      ...tighter.after,
+    ]);
+    if (byteLength(prompt) <= budget) return prompt;
+  }
+
+  // Never send an oversized prompt: the server would drop its end silently.
+  const prompt = render([...full.before, ...full.after]);
+  const size = byteLength(prompt);
+  if (size > budget)
+    throw acpError(
+      `This request is ${Math.ceil(size / 1000)} KB even after condensing the history, above the ${Math.floor(budget / 1000)} KB Antigravity input budget (the server ignores everything past 192 KB). Shorten the latest message or attach the content as a file the model can read with tools.`,
+      'ACP_PROMPT_TOO_LARGE',
+    );
+  return prompt;
+}
+
+interface Condensed {
+  /** Preamble and, when messages were omitted, the note that says so. */
+  before: Rendered[];
+  after: Rendered[];
+  /** Messages of earlier turns that were omitted, oldest first. */
+  dropped: Rendered[];
+}
+
+function condense(
+  messages: Rendered[],
+  originals: GenerateOptions['messages'],
+  render: (history: Rendered[]) => string,
+  budget: number,
+): Condensed {
   const latestHumanOffset = [...originals].reverse().findIndex(isHuman);
   const hasHuman = latestHumanOffset >= 0;
   const latestHuman = hasHuman ? originals.length - 1 - latestHumanOffset : -1;
@@ -237,22 +371,19 @@ function fitToBudget(
   let preambleEnd = 0;
   while (preambleEnd < tailStart && isPreamble(originals[preambleEnd]!)) preambleEnd++;
 
-  const preamble = messages.slice(0, preambleEnd);
-  let middle = messages.slice(preambleEnd, tailStart);
-  const tail = messages.slice(tailStart);
+  const isContext = (m: Rendered) => m.role === 'user' && SESSION_CONTEXT.has(m.source ?? '');
+  const conversation = (m: Rendered) => !isContext(m);
+  const preamble = [
+    ...messages.slice(0, preambleEnd),
+    ...messages.slice(preambleEnd).filter(isContext),
+  ].map(shortenCatalog);
+  let middle = messages.slice(preambleEnd, tailStart).filter(conversation);
+  const tail = messages.slice(tailStart).filter(conversation);
 
   // 1. Shorten old tool outputs and arguments.
   middle = middle.map((m) => shortenMessage(m, OLD_TOOL_OUTPUT_BYTES));
-  const omissionNote = (count: number, scope = 'earlier messages'): Rendered => ({
-    role: 'user',
-    source: 'dsh-antigravity-acp',
-    content: [
-      {
-        type: 'text',
-        text: `[${count} ${scope} omitted to fit the Antigravity input limit]`,
-      },
-    ],
-  });
+  const omissionNote = (count: number, scope = 'earlier messages'): Rendered =>
+    note(`[${count} ${scope} omitted to fit the Antigravity input limit]`);
   const assemble = (head: Rendered[], kept: Rendered[], end: Rendered[], omitted: number) => [
     ...head,
     ...(omitted ? [omissionNote(omitted)] : []),
@@ -270,13 +401,18 @@ function fitToBudget(
     while (omitted < middle.length && excess > 0) excess -= sizes[omitted++]!;
   }
   let kept = middle.slice(omitted);
-  prompt = render(assemble(preamble, kept, tail, omitted));
+  let prompt = render(assemble(preamble, kept, tail, omitted));
   while (byteLength(prompt) > budget && kept.length) {
     kept = kept.slice(1);
     omitted++;
     prompt = render(assemble(preamble, kept, tail, omitted));
   }
-  if (byteLength(prompt) <= budget) return prompt;
+  const done = (head: Rendered[], end: Rendered[]): Condensed => ({
+    before: assemble(head, [], [], omitted),
+    after: [...kept, ...end],
+    dropped: middle.slice(0, omitted),
+  });
+  if (byteLength(prompt) <= budget) return done(preamble, tail);
 
   // 3. Still too large (middle is empty): condense the current turn and, only
   // when needed, shorten the preamble.
@@ -284,17 +420,12 @@ function fitToBudget(
   const turnHead = tail.slice(0, 1);
   let turnRest = tail.slice(1);
   let omittedTurn = 0;
-  const assembleTurn = () =>
-    assemble(
-      head,
-      kept,
-      [
-        ...turnHead,
-        ...(omittedTurn ? [omissionNote(omittedTurn, 'earlier messages in this turn')] : []),
-        ...turnRest,
-      ],
-      omitted,
-    );
+  const turn = () => [
+    ...turnHead,
+    ...(omittedTurn ? [omissionNote(omittedTurn, 'earlier messages in this turn')] : []),
+    ...turnRest,
+  ];
+  const assembleTurn = () => assemble(head, kept, turn(), omitted);
 
   // 3a. Shorten current-turn tool outputs/arguments down to OLD_TOOL_OUTPUT_BYTES
   // before touching the preamble or dropping current-turn messages.
@@ -354,14 +485,8 @@ function fitToBudget(
     prompt = render(assembleTurn());
   }
 
-  // 4. Never send an oversized prompt: the server would drop its end silently.
-  const size = byteLength(prompt);
-  if (size > budget)
-    throw acpError(
-      `This request is ${Math.ceil(size / 1000)} KB even after condensing the history, above the ${Math.floor(budget / 1000)} KB Antigravity input budget (the server ignores everything past 192 KB). Shorten the latest message or attach the content as a file the model can read with tools.`,
-      'ACP_PROMPT_TOO_LARGE',
-    );
-  return prompt;
+  // The caller refuses a prompt that is still too large.
+  return done(head, turn());
 }
 
 export function sourceKind(message: PromptMessage): string | undefined {

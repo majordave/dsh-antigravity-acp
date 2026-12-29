@@ -185,4 +185,58 @@ describe('prompt fits the Antigravity input limit', () => {
     expect(prompt).toContain('NO_HUMAN_TOOL_39');
     expect(prompt).not.toContain('NO_HUMAN_ASST_0 ');
   });
+
+  // DSH logs the session context after the first human message, not before it.
+  function dshOrderedSession(currentTurnSteps: number) {
+    const skills = Array.from(
+      { length: 90 },
+      (_, i) => `- \`skill-${i}\`: ${'long description '.repeat(30)}`,
+    );
+    const messages: unknown[] = [
+      msg('system', 'system-prompt', 'SYS_START ' + 'p'.repeat(97000) + ' SYS_END'),
+      msg('user', 'user', 'FIRST_REQUEST'),
+      msg('user', 'agent-instructions', 'AGENTS_MD_RULES ' + 'r'.repeat(3000)),
+      msg('user', 'runtime-context', 'Current working directory: /work/project'),
+      msg('user', 'skill-catalog', '<available_skills>\n' + skills.join('\n')),
+    ];
+    for (let i = 0; i < 30; i++) {
+      messages.push(msg('user', 'user', `OLD_REQUEST_${i}`));
+      messages.push(
+        msg('tool', 'tool', `OLD_TOOL_${i} ` + 'o'.repeat(9000), { toolCallId: `o${i}` }),
+      );
+      messages.push(msg('assistant', 'model', `OLD_ANSWER_${i} ` + 'a'.repeat(900)));
+    }
+    messages.push(msg('user', 'user', 'LATEST_REQUEST use my browser to check this'));
+    for (let i = 0; i < currentTurnSteps; i++) {
+      messages.push(msg('assistant', 'model', `STEP_${i} ` + 's'.repeat(1200)));
+      messages.push(
+        msg('tool', 'tool', `STEP_TOOL_${i} ` + 't'.repeat(15000), { toolCallId: `t${i}` }),
+      );
+    }
+    return messages;
+  }
+
+  it.each([0, 6, 40])(
+    'keeps AGENTS.md, the working directory and every skill name logged after the first request (%i steps)',
+    (steps) => {
+      const prompt = build(dshOrderedSession(steps));
+      expect(bytes(prompt)).toBeLessThanOrEqual(180000);
+      expect(prompt).toContain('AGENTS_MD_RULES');
+      expect(prompt).toContain('Current working directory: /work/project');
+      expect(prompt).toContain('`skill-0`');
+      expect(prompt).toContain('`skill-89`');
+      expect(prompt).toContain('LATEST_REQUEST');
+    },
+  );
+
+  it('keeps the latest dialogue of earlier turns when the current turn fills the budget', () => {
+    const prompt = build(dshOrderedSession(40));
+    expect(prompt).toContain('OLD_REQUEST_29');
+    expect(prompt).toContain('OLD_ANSWER_29');
+    expect(prompt).toContain('OLD_REQUEST_27');
+    expect(prompt).not.toContain('OLD_TOOL_0 ');
+    expect(prompt).toContain('STEP_TOOL_39');
+    expect(prompt.indexOf('OLD_REQUEST_28')).toBeLessThan(prompt.indexOf('OLD_REQUEST_29'));
+    expect(prompt.indexOf('OLD_ANSWER_29')).toBeLessThan(prompt.indexOf('LATEST_REQUEST'));
+  });
 });

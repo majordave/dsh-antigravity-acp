@@ -13,6 +13,12 @@ export declare function buildPrompt(options: GenerateOptions, config: Config, pr
  * when they do not fit the input budget, so the caller rebuilds instead.
  */
 export declare function buildContinuationPrompt(options: GenerateOptions, added: GenerateOptions['messages'], config: Config, prepared?: PreparedImages): string | undefined;
+/**
+ * Prompt that hands finished DSH tool calls to the ACP session that asked for them,
+ * after its turn was ended to attach images. Returns undefined when it does not fit
+ * the input budget, so the caller rebuilds instead.
+ */
+export declare function buildToolResultPromptBlocks(options: GenerateOptions, added: GenerateOptions['messages'], config: Config, prepared?: PreparedImages): AcpContentBlock[] | undefined;
 type PromptMessage = GenerateOptions['messages'][number];
 export declare const isHuman: (m: PromptMessage) => boolean;
 export declare function sourceKind(message: PromptMessage): string | undefined;

@@ -50,6 +50,22 @@ A resting conversation never changes routing: `has()` stays true only for
 sessions parked on DSH tool calls, so requests without tools keep using the
 text route.
 
+## Images inside a tool loop
+
+Images cannot travel in an MCP tool result (Antigravity offloads them to disk).
+When new images arrive for a parked turn, the plugin cancels the parked prompt,
+waits for it to end and sends only the new results, context and images to the same
+ACP session. The agent records those calls as canceled, so the prompt states that
+they finished and must not be repeated. Without a confirmed cancellation, with a
+missing result or over budget, the turn is rebuilt from DSH history.
+
+## What a rebuild keeps
+
+A rebuild over `promptBudgetBytes` always keeps the session context (AGENTS.md,
+runtime context and the skill catalog with shortened descriptions), wherever DSH
+logged it. When earlier turns are omitted, one ninth of the budget is reserved for
+their latest human messages and final answers.
+
 ## Out of scope
 
 - The text-only route (requests without tools) keeps a fresh session per call.

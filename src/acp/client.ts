@@ -335,6 +335,28 @@ export class AcpClient {
     await this.reset();
   }
 
+  /**
+   * Cancel a running prompt but keep its session for the next one. Resolves to
+   * true once the server ended that prompt, false when it did not in time.
+   */
+  async cancelTurn(
+    sessionId: string,
+    turn: Promise<unknown>,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (!this.connected) return false;
+    try {
+      await this.bounded(
+        this.connection!.agent.notify(methods.agent.session.cancel, { sessionId }).then(() => turn),
+        this.config.cancelGraceMs,
+        signal,
+      );
+      return this.connected;
+    } catch {
+      return false;
+    }
+  }
+
   async cancelAndReset(sessionId?: string): Promise<void> {
     if (this.stopping) return this.stopping;
     if (sessionId && this.connected) {

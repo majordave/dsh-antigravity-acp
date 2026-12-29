@@ -54,7 +54,14 @@ export declare class ToolSessions {
     private persistedContinuation;
     private canPersist;
     private persist;
-    /** Reopen a resting conversation for the next DSH turn. */
+    /** True when every parked call has exactly one DSH result among the added messages. */
+    private answered;
+    /**
+     * End the prompt parked on DSH tools and keep its ACP session, so the results can
+     * follow in a new prompt. False means the session is not safe to continue.
+     */
+    private interrupt;
+    /** Reopen a resting or interrupted conversation for its next ACP prompt. */
     private wake;
     /** Keep a completed turn's ACP session for the next turn of the same DSH session. */
     private rest;

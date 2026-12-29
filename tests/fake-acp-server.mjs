@@ -103,8 +103,9 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   }
   if (method === 'session/cancel') {
     cancelled.add(p.sessionId);
-    if (variant !== 'ignore-cancel') {
+    if (variant !== 'ignore-cancel' && variant !== 'bridge-chat-ignore-cancel') {
       const rid = active.get(p.sessionId);
+      active.delete(p.sessionId);
       if (rid) send({ id: rid, result: { stopReason: 'cancelled' } });
     }
     return;
@@ -304,8 +305,9 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       return;
     }
     if (
-      (variant === 'bridge-chat' || variant === 'bridge-chat-resume') &&
+      variant.startsWith('bridge-chat') &&
       bridges.get(sid)?.length &&
+      !p.prompt[0].text.includes('CALL_AGAIN') &&
       (!p.prompt[0].text.includes('CALL_TOOL') || p.prompt[0].text.includes('"role":"tool"'))
     ) {
       // Echo which ACP session answered and exactly what it was sent.
@@ -361,6 +363,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         if ((await permission).outcome.outcome !== 'selected')
           throw Error('Bridge permission denied');
         const result = await mcp.callTool({ name: tools[0].name, arguments: { path } });
+        // A cancelled turn says nothing more, like the official server.
+        if (active.get(sid) !== id) return '';
         update(sid, { sessionUpdate: 'tool_call_update', toolCallId: acpId, status: 'completed' });
         return JSON.stringify(result);
       };
@@ -371,6 +375,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         else if (variant === 'bridge-sequential')
           result = (await call('first')) + '|' + (await call('second'));
         else result = await call('x');
+        if (active.get(sid) !== id) return;
         recordCall(sid, { input: 60, output: 12, cacheRead: 930 });
         update(sid, { sessionUpdate: 'usage_update', used: 40, size: 200000 });
         update(sid, {
